@@ -914,16 +914,23 @@ __device__ __forceinline__ float act_split(float gv, float uv, float limit, int 
 template <int EPI>
 constexpr int kRole0 = EPI == 3 ? 1 : 0;   // the matrix the pass reads first (3: the up)
 __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
+    unsigned long long p = 0ull;
     if (a.grp_ptr == nullptr) {
-        const unsigned long long p = a.plan_ptr[grp];
+        p = a.plan_ptr[grp];
         if (p == 0ull) return false;
+        const bool in = p >= a.ptr_lo && p < a.ptr_hi;
+        if (a.ptr_inv ? in : !in) return false;
         blob = (const uint8_t*) p;
         m0 = grp;
         m1 = grp + 1;
         return true;
     }
     if (grp >= *a.n_groups) return false;
-    blob = (const uint8_t*) a.grp_ptr[grp];
+    p = a.grp_ptr[grp];
+    if (p == 0ull) return false;
+    const bool in = p >= a.ptr_lo && p < a.ptr_hi;
+    if (a.ptr_inv ? in : !in) return false;
+    blob = (const uint8_t*) p;
     m0 = a.grp_start[grp];
     m1 = a.grp_start[grp + 1];
     return true;

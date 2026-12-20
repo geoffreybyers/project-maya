@@ -73,10 +73,12 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
+    unsigned long long ptr_lo = 0, ptr_hi = ~0ull;   // optional blob address filter (2-class asym VRAM)
+    int ptr_inv = 0, _pad_ptr = 0;
 };
 // Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
 // and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
-static_assert(sizeof(Args) == 144, "Args must have no implicit padding bytes");
+static_assert(sizeof(Args) == 168, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.

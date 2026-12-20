@@ -434,7 +434,7 @@ void q8_quant_jobs(const Q8Jobs& J, int n, cudaStream_t s) {
 // launch at each job; share: a job whose input an earlier one's is (the same x, stride, rows and k - wq_a, wkv and the
 // compressor's two on one x, the shared expert's w1 and w3) reads that job's rows instead of rounding them again
 struct Q8Round {
-    Q8Jobs J;
+    Q8Jobs J{};
     int n = 0;   // (<= kMaxMvJobs: a job adds one at most)
     bool batch = true, share = true;
     // (rq, rd): where the job reads its rows - (q, d), or the earlier job's
@@ -951,19 +951,28 @@ struct MxArgs {
     const int8_t* hq;   // h rounded to int8, row e = the entry, rows of n_ff
     const float* hd;
     int pexp;           // (DS4_LANE_PARITY) the SwiGLU's exp in plain IEEE operations, as the CPU lane's rows
+    unsigned long long ptr_lo = 0, ptr_hi = ~0ull;
+    int ptr_inv = 0;
 };
 
 __device__ __forceinline__ bool mx_group(const MxArgs& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
+    unsigned long long p = 0ull;
     if (a.grp_ptr == nullptr) {
-        const unsigned long long p = a.plan_ptr[grp];
+        p = a.plan_ptr[grp];
         if (p == 0ull) return false;
+        const bool in = p >= a.ptr_lo && p < a.ptr_hi;
+        if (a.ptr_inv ? in : !in) return false;
         blob = (const uint8_t*) p;
         m0 = grp;
         m1 = grp + 1;
         return true;
     }
     if (grp >= *a.n_groups) return false;
-    blob = (const uint8_t*) a.grp_ptr[grp];
+    p = a.grp_ptr[grp];
+    if (p == 0ull) return false;
+    const bool in = p >= a.ptr_lo && p < a.ptr_hi;
+    if (a.ptr_inv ? in : !in) return false;
+    blob = (const uint8_t*) p;
     m0 = a.grp_start[grp];
     m1 = a.grp_start[grp + 1];
     return true;
@@ -2280,6 +2289,124 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
         check("win_experts");
         return true;
     }
+    if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+    return win_experts_combine(a, s);
+}
+
+void moe_gate_up_asym(const x3::MoeArgs& a, const float* x, float* h, const x3::ExpertLayout& c1_lay,
+                      unsigned long long c0_lo, unsigned long long c0_hi, cudaStream_t s) {
+    graphs::Dyn dyn;
+    if (!mx_geometry("moe_gate_up_asym", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return;
+    auto run_cls = [&](const x3::ExpertLayout& lay, int inv) {
+        if (!mx_role(lay, true)) {
+            iq::Args ia;
+            if (!iq_args(lay, a.n_embd, a.n_ff, a.limit, ia, "moe_gate_up_asym", true)) return;
+            ia.plan_ptr = a.plan_ptr; ia.h = h; ia.xq = sc->xq; ia.xd = sc->xd;
+            ia.ptr_lo = c0_lo; ia.ptr_hi = c0_hi; ia.ptr_inv = inv;
+            iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+            iq::gate_up(ia, a.k, 1, s);
+        } else {
+            MxArgs m = mx_args(lay, a.n_embd, a.n_ff, a.limit);
+            m.plan_ptr = a.plan_ptr; m.x = x; m.h = h; m.xq = sc->xq; m.xd = sc->xd;
+            m.ptr_lo = c0_lo; m.ptr_hi = c0_hi; m.ptr_inv = inv;
+            q8_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+            launch_groups<GateUpK>(m, a.n_ff, a.k, 1, s);
+        }
+    };
+    if (c0_hi > c0_lo) run_cls(a.lay, 0);
+    run_cls(c1_lay, 1);
+    check("moe_gate_up_asym");
+}
+
+void moe_down_asym(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out,
+                   const x3::ExpertLayout& c1_lay, unsigned long long c0_lo, unsigned long long c0_hi, cudaStream_t s) {
+    graphs::Dyn dyn;
+    if (!mx_geometry("moe_down_asym", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return;
+    auto run_cls = [&](const x3::ExpertLayout& lay, int inv) {
+        const bool mx = mx_role(lay, false);
+        (mx ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+        if (!mx) {
+            iq::Args ia;
+            if (!iq_args(lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down_asym", false)) return;
+            ia.plan_ptr = a.plan_ptr; ia.part = sc->part; ia.hq = sc->hq; ia.hd = sc->hd;
+            ia.ptr_lo = c0_lo; ia.ptr_hi = c0_hi; ia.ptr_inv = inv;
+            iq::down(ia, a.k, 1, s);
+        } else {
+            MxArgs m = mx_args(lay, a.n_embd, a.n_ff, a.limit);
+            m.plan_ptr = a.plan_ptr; m.h = const_cast<float*>(h); m.part = sc->part; m.hq = sc->hq; m.hd = sc->hd;
+            m.ptr_lo = c0_lo; m.ptr_hi = c0_hi; m.ptr_inv = inv;
+            launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
+        }
+    };
+    if (c0_hi > c0_lo) run_cls(a.lay, 0);
+    run_cls(c1_lay, 1);
+    CombArgs c{};
+    c.plan_ptr = a.plan_ptr; c.plan_w = a.plan_w; c.part = sc->part;
+    c.cpu_part = a.cpu_part; c.cpu_stride = (size_t) a.n_embd; c.cpu_flag = a.cpu_flag;
+    c.cpu_picks = a.cpu_picks; c.cpu_pick_stride = a.cpu_pick_stride; c.cpu_pmask = a.cpu_pmask;
+    c.sh_out = sh_out; c.out = out; c.out_stride = (size_t) a.n_embd; c.k = a.k; c.n_embd = a.n_embd;
+    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
+    check("moe_down_asym");
+}
+
+bool win_experts_asym(const x3::WinArgs& a, const x3::ExpertLayout& c1_lay,
+                      unsigned long long c0_lo, unsigned long long c0_hi, cudaStream_t s, bool skip_combine) {
+    graphs::Dyn dyn;
+    if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts_asym", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
+        a.part == nullptr || a.out == nullptr) return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    const int groups = a.T * a.k;
+    const bool mx_gu0 = mx_role(a.lay, true), mx_d0 = mx_role(a.lay, false);
+    const bool mx_gu1 = mx_role(c1_lay, true), mx_d1 = mx_role(c1_lay, false);
+    auto run_gu = [&](const x3::ExpertLayout& lay, bool mx, int inv, bool do_quant) {
+        if (do_quant) (mx ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+        if (mx) {
+            MxArgs m = mx_args(lay, a.n_embd, a.n_ff, a.limit);
+            m.grp_ptr = a.grp_ptr; m.grp_start = a.grp_start; m.grp_ent = a.grp_ent; m.n_groups = a.n_groups;
+            m.x = a.x; m.x_stride = a.x_stride; m.h = a.h; m.part = a.part;
+            m.xq = sc->xq; m.xd = sc->xd; m.hq = sc->hq; m.hd = sc->hd;
+            m.ptr_lo = c0_lo; m.ptr_hi = c0_hi; m.ptr_inv = inv;
+            launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+        } else {
+            iq::Args ia;
+            if (!iq_args(lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts_asym", true)) return false;
+            ia.grp_ptr = a.grp_ptr; ia.grp_start = a.grp_start; ia.grp_ent = a.grp_ent; ia.n_groups = a.n_groups;
+            ia.h = a.h; ia.part = a.part; ia.xq = sc->xq; ia.xd = sc->xd; ia.hq = sc->hq; ia.hd = sc->hd;
+            ia.ptr_lo = c0_lo; ia.ptr_hi = c0_hi; ia.ptr_inv = inv;
+            iq::gate_up(ia, groups, a.T, s);
+        }
+        return true;
+    };
+    auto run_dn = [&](const x3::ExpertLayout& lay, bool mx, int inv, bool do_quant) {
+        if (do_quant) (mx ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+        if (mx) {
+            MxArgs m = mx_args(lay, a.n_embd, a.n_ff, a.limit);
+            m.grp_ptr = a.grp_ptr; m.grp_start = a.grp_start; m.grp_ent = a.grp_ent; m.n_groups = a.n_groups;
+            m.x = a.x; m.x_stride = a.x_stride; m.h = a.h; m.part = a.part;
+            m.xq = sc->xq; m.xd = sc->xd; m.hq = sc->hq; m.hd = sc->hd;
+            m.ptr_lo = c0_lo; m.ptr_hi = c0_hi; m.ptr_inv = inv;
+            launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
+        } else {
+            iq::Args ia;
+            if (!iq_args(lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts_asym", false)) return false;
+            ia.grp_ptr = a.grp_ptr; ia.grp_start = a.grp_start; ia.grp_ent = a.grp_ent; ia.n_groups = a.n_groups;
+            ia.h = a.h; ia.part = a.part; ia.xq = sc->xq; ia.xd = sc->xd; ia.hq = sc->hq; ia.hd = sc->hd;
+            ia.ptr_lo = c0_lo; ia.ptr_hi = c0_hi; ia.ptr_inv = inv;
+            iq::down(ia, groups, a.T, s);
+        }
+        return true;
+    };
+    const bool has_c0 = c0_hi > c0_lo;
+    if (has_c0 && !run_gu(a.lay, mx_gu0, 0, true)) return false;
+    if (!run_gu(c1_lay, mx_gu1, 1, !has_c0 || mx_gu0 != mx_gu1)) return false;
+    if (has_c0 && !run_dn(a.lay, mx_d0, 0, true)) return false;
+    if (!run_dn(c1_lay, mx_d1, 1, !has_c0 || mx_d0 != mx_d1)) return false;
+    if (skip_combine) { check("win_experts_asym"); return true; }
     if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
     return win_experts_combine(a, s);
 }

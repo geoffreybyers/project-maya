@@ -4637,7 +4637,19 @@ int main(int argc, char** argv) {
     const maya::ds4::Stats sp = m.stats();
     if (prof_prompt) cudaProfilerStart();
     const double t0 = now_ms();
+    const bool dump_via_step = df != nullptr && std::getenv("DS4_DUMP_VIA_STEP") != nullptr &&
+                               std::atoi(std::getenv("DS4_DUMP_VIA_STEP")) != 0;
     for (size_t a = 0; a < ids.size();) {
+        if (dump_via_step) {
+            const bool ok = (a == 0) ? m.feed(ids.data(), 1, 1, err) : m.step(ids[a], true, err);
+            if (!ok) {
+                std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                return 1;
+            }
+            if (m.logits(lg)) std::fwrite(lg.data(), 4, lg.size(), df);
+            ++a;
+            continue;
+        }
         const int T = (int) std::min<size_t>((size_t) window, ids.size() - a);
         const bool last = a + (size_t) T == ids.size();
         if (!m.feed(ids.data() + a, T, df != nullptr ? T : (last ? 1 : 0), err)) {
